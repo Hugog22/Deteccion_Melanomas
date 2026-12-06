@@ -1,86 +1,108 @@
 # Detección de melanoma
 
-Proyecto de investigación para entrenar y evaluar un clasificador de lesiones cutáneas a partir de imágenes dermatoscópicas. El repositorio incluye un pipeline de datos y entrenamiento, evaluación del modelo y visualización de activaciones mediante Grad-CAM++.
+Proyecto de investigación para entrenar y evaluar un clasificador de melanoma en imágenes dermatoscópicas de ISIC 2020, con especial atención a que el modelo no aprenda atajos (efecto *Clever Hans*).
 
 El software es experimental y no está destinado al diagnóstico ni a la toma de decisiones clínicas.
 
 ## Contenido
 
-- `run_pipeline.py`: prepara los datos, entrena el modelo y ejecuta la evaluación y el análisis XAI.
-- `evaluate_trained_model.py`: evalúa un checkpoint existente sin volver a entrenar.
-- `run_xai_only.py`: genera visualizaciones Grad-CAM++ a partir de un modelo y metadatos existentes.
-- `src/data_pipeline.py`: carga y prepara los datos, crea los conjuntos de datos y los cargadores.
-- `src/model.py`: definición y entrenamiento del clasificador.
-- `src/evaluation.py`: métricas, calibración y análisis estadístico.
-- `src/xai_gradcam.py`: generación y análisis de mapas de activación.
-- `melanoma_detection.ipynb`: notebook de exploración del proyecto.
-- `tests/`: pruebas automatizadas.
+| Archivo | Para qué sirve |
+|---|---|
+| `run_pipeline.py` | Prepara los datos y entrena un modelo |
+| `evaluate_trained_model.py` | Evalúa uno o varios modelos (ensemble) |
+| `run_xai_only.py` | Genera mapas Grad-CAM++ |
+| `scripts/train.slurm` | Lanza el entrenamiento en un clúster con SLURM |
+| `melanoma_detection.ipynb` | Exploración de datos y resultados |
+| `src/` | Configuración, datos, modelo, evaluación y explicabilidad |
+| `tests/` | Pruebas automáticas |
 
-Los directorios `data/`, `checkpoints/` y `results/` contienen datos o artefactos generados y están excluidos del control de versiones.
-
-## Requisitos
-
-- Python 3.10 o posterior.
-- Dependencias de Python indicadas en [`requirements.txt`](requirements.txt).
-- Para entrenar con un rendimiento razonable, se recomienda una GPU compatible con PyTorch. También se puede ejecutar en CPU, con un coste de tiempo mayor.
+`data/`, `checkpoints/` y `results/` no se suben al repositorio.
 
 ## Instalación
+
+Requiere Python 3.10 o posterior y, para entrenar, una GPU.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-En Windows, activa el entorno con `.venv\Scripts\activate`.
-
 ## Datos
 
-El pipeline está configurado para trabajar con ISIC 2020. Puede utilizar un conjunto de imágenes y metadatos locales o intentar obtener imágenes mediante la API de ISIC Archive. La configuración y las rutas se definen en `CONFIG` dentro de `run_pipeline.py`.
+Descarga de la competición [SIIM-ISIC Melanoma Classification](https://www.kaggle.com/c/siim-isic-melanoma-classification/data) el CSV y las imágenes de entrenamiento, y colócalos así:
 
-Para hacer una partición estricta por paciente, el pipeline requiere identificadores de paciente fiables. Si se usa el CSV de etiquetas de ISIC 2020, configúralo en `isic2020_ground_truth_csv`; las imágenes locales se indican en `isic2020_images_dir`. Por defecto, el entrenamiento se detiene si no puede verificar el agrupamiento por paciente. No desactives esta comprobación para resultados que se vayan a presentar como evaluación independiente.
-
-Los datos de ISIC están sujetos a sus propias condiciones de acceso y uso. Consulta la fuente del conjunto antes de descargarlo o redistribuirlo.
-
-## Ejecución
-
-Inicia el pipeline de entrenamiento y evaluación con:
-
-```bash
-python run_pipeline.py
+```
+data/
+├── ISIC_2020_Training_GroundTruth_v2.csv
+└── isic2020_jpeg/ISIC_*.jpg
 ```
 
-El script guarda checkpoints en `checkpoints/main/` y resultados en `results/`. Los nombres y la configuración de salida se pueden consultar en `run_pipeline.py`.
+La primera ejecución genera `data/cache_512/` (unos 3 GB) con las imágenes ya recortadas. A partir de ahí los originales no hacen falta: para llevar los datos a otra máquina basta con copiar el CSV y esa carpeta.
 
-Para evaluar un modelo ya entrenado, asegúrate de que el checkpoint y el `data/metadata.csv` correspondiente estén disponibles y ejecuta:
+Los datos de ISIC tienen sus propias condiciones de uso.
 
-```bash
-python evaluate_trained_model.py
-```
+## Uso
 
-Para generar mapas Grad-CAM++ sin volver a entrenar:
+### En un clúster con SLURM
 
 ```bash
-python run_xai_only.py
+# 1. Una sola vez, en un nodo con internet: caché de imágenes y pesos de ImageNet
+python run_pipeline.py --prepare-only
+
+# 2. Entrena 3 modelos (semillas 1, 2 y 3). Si se corta, vuelve a lanzarlo y continúa
+sbatch scripts/train.slurm
+
+# 3. Cuando hayas decidido el modelo final, y solo entonces, evalúalo en test
+python evaluate_trained_model.py --runs b4_380_s1 b4_380_s2 b4_380_s3
 ```
 
-El notebook puede abrirse con Jupyter:
+Revisa antes las líneas `#SBATCH` de `scripts/train.slurm`: la partición y los límites dependen de cada clúster.
+
+### A mano
 
 ```bash
-jupyter notebook melanoma_detection.ipynb
+python run_pipeline.py --run-name b4_380                    # entrenar
+python evaluate_trained_model.py --runs b4_380 --val-only   # comparar modelos sin tocar el test
+python evaluate_trained_model.py --runs b4_380              # evaluación final
+python run_xai_only.py --run b4_380                         # mapas Grad-CAM++
 ```
 
-## Modelo y evaluación
+Todos los campos de `src/config.py` se pueden cambiar desde la línea de comandos (`python run_pipeline.py --help`). Por ejemplo, para probar otra red de timm:
 
-La configuración actual de `run_pipeline.py` usa EfficientNet-B4 con pesos preentrenados en ImageNet y entradas de 380 × 380 píxeles. El entrenamiento incluye ponderación de clases, pérdida focal, aumentación, pesos EMA y precisión mixta cuando el dispositivo lo permite. Los detalles configurables están en el diccionario `CONFIG` y en los módulos de `src/`.
+```bash
+python run_pipeline.py --run-name convnext_384 --arch convnext_tiny.fb_in22k_ft_in1k_384 --img-size 384
+```
 
-La evaluación incluye métricas de clasificación, selección del umbral con el conjunto de validación, calibración de temperatura y estimaciones bootstrap de intervalos de confianza. Grad-CAM++ proporciona visualizaciones de las regiones que contribuyen a la salida del modelo; estas visualizaciones no validan por sí mismas la explicación ni el rendimiento clínico.
+Si falta memoria en la GPU, baja `--batch-size`.
 
-Los resultados dependen del conjunto de datos, la partición, el checkpoint y la configuración usados. No se incluyen aquí cifras de rendimiento como resultados de referencia, porque deben acompañarse de la procedencia de los datos y de la configuración exacta de cada ejecución.
+### Pruebas
 
-## Uso responsable y limitaciones
+```bash
+python -m unittest discover -s tests -t .
+```
 
-Este proyecto es únicamente para investigación y desarrollo. No es un producto sanitario ni ha sido validado para uso clínico. Antes de considerar cualquier aplicación clínica se necesitarían, entre otros aspectos, validación externa independiente, evaluación prospectiva, análisis de rendimiento por subgrupos y revisión regulatoria aplicable.
+## Cómo funciona
 
-Una partición por paciente ayuda a reducir la fuga de información entre entrenamiento y evaluación, pero no sustituye la validación externa. Los mapas de activación son herramientas exploratorias y no deben interpretarse como evidencia de causalidad o razonamiento clínico.
+- **Split por paciente.** 70/15/15, siempre el mismo sea cual sea `--seed`. Ningún paciente está en dos conjuntos.
+- **Preprocesado.** Recorte cuadrado central sin deformar. En ISIC 2020 la proporción de la foto predice la etiqueta por sí sola (AUC ≈ 0,74), porque refleja el hospital de origen; estirar la imagen o enmarcarla en un círculo le regala ese atajo al modelo.
+- **Modelo.** EfficientNet-B4 preentrenada en ImageNet, a 380 px y con todas las capas entrenables.
+- **Desbalance.** Solo un 1,7 % son melanomas. Se corrige únicamente con el muestreo, y las probabilidades se recalibran después (Platt) con validación.
+- **Umbral.** El más específico que alcanza un 90 % de sensibilidad en validación. El test no interviene.
+- **Intervalos de confianza.** Bootstrap por paciente, ya que las imágenes de una misma persona no son independientes.
+
+### Pruebas de atajos
+
+| Prueba | Señal de alarma |
+|---|---|
+| AUC entre fotos de la misma resolución | Muy por debajo del AUC global: reconoce la procedencia |
+| AUC viendo solo la periferia | Cercano al de la imagen completa: apenas necesita la lesión |
+| Grad-CAM++ | Activación sistemática en reglas, tinta o bordes |
+
+## Limitaciones
+
+- Reglas, marcas de tinta y viñeteo forman parte de las fotos y no se eliminan: las pruebas anteriores miden si el modelo se apoya en ellos, pero no lo evitan.
+- El test tiene solo 96 melanomas, así que los intervalos son anchos.
+- No hay validación externa ni análisis por tono de piel (ISIC 2020 no lo incluye).
+- Grad-CAM++ es exploratorio y no demuestra en qué se basa el modelo.
+- No es un producto sanitario. Un uso clínico requeriría validación externa y prospectiva, y revisión regulatoria.

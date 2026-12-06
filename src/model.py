@@ -1,589 +1,248 @@
+"""Modelo y bucle de entrenamiento."""
+
+import copy
+import json
+import math
+import os
+import time
+from contextlib import nullcontext
+from dataclasses import asdict
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import numpy as np
 import torch
 import torch.nn as nn
-import torch.optim as optim
-from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
-import time
-import copy
-import ssl
-from typing import Tuple, Dict, Any
-from sklearn.metrics import roc_auc_score, accuracy_score
+import torch.nn.functional as F
+from sklearn.metrics import roc_auc_score
+from torch.utils.data import DataLoader
 
-# Fix SSL para macOS sin certificados instalados
-try:
-    ssl._create_default_https_context = ssl._create_unverified_context
-except Exception:
-    pass
+from src.config import Config
 
-from torchvision.models import efficientnet_b4, EfficientNet_B4_Weights
+
+def get_device() -> torch.device:
+    if torch.cuda.is_available():
+        torch.backends.cudnn.benchmark = True
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def to_device(t: torch.Tensor, device: torch.device) -> torch.Tensor:
+    # En MPS (Mac), non_blocking=True entrega lotes corruptos a la GPU: solo en CUDA.
+    return t.to(device, non_blocking=device.type == "cuda")
+
+
+# ── Modelo ───────────────────────────────────────────────────────────────────
+class MelanomaClassifier(nn.Module):
+    """CNN preentrenada en ImageNet + una única neurona de salida (logit)."""
+
+    def __init__(self, arch: str = "efficientnet_b4", pretrained: bool = True, dropout: float = 0.4):
+        super().__init__()
+        if arch == "efficientnet_b4":
+            from torchvision.models import EfficientNet_B4_Weights, efficientnet_b4
+            net = efficientnet_b4(weights=EfficientNet_B4_Weights.IMAGENET1K_V1 if pretrained else None)
+            self.features, dim = net.features, 1792
+        else:
+            import timm
+            # num_classes=0 y global_pool="" → devuelve el mapa de características (B, C, H, W)
+            self.features = timm.create_model(arch, pretrained=pretrained, num_classes=0, global_pool="")
+            dim = self.features.num_features
+        self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(dim, 1))
+
+    def forward_head(self, feature_map: torch.Tensor) -> torch.Tensor:
+        return self.head(feature_map.mean(dim=(2, 3))).squeeze(1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.forward_head(self.features(x))
+
 
 class EMA:
-    """
-    Clase para mantener la Media Móvil Exponencial (EMA) de los pesos del modelo.
-    Ayuda a estabilizar y mejorar el rendimiento de la evaluación en entrenamiento.
-    """
-    def __init__(self, model: nn.Module, decay: float = 0.999):
+    """Media móvil exponencial de pesos Y buffers (BatchNorm incluidas)."""
+
+    def __init__(self, model: nn.Module, decay: float):
         self.decay = decay
-        self.shadow = {}
-        self.original = {}
-        
-        # Registrar los pesos iniciales de los parámetros entrenables
-        for name, param in model.named_parameters():
-            if param.requires_grad:
-                self.shadow[name] = param.data.clone()
-                
-    def update(self, model: nn.Module):
-        """Actualiza los pesos sombra (shadow) usando la fórmula EMA."""
-        for name, param in model.named_parameters():
-            if param.requires_grad:
-                assert name in self.shadow
-                new_average = (1.0 - self.decay) * param.data + self.decay * self.shadow[name]
-                self.shadow[name] = new_average.clone()
-                
-    def apply_shadow(self, model: nn.Module):
-        """Aplica los pesos de EMA al modelo para validación/inferencia."""
-        for name, param in model.named_parameters():
-            if param.requires_grad:
-                self.original[name] = param.data.clone()
-                param.data = self.shadow[name]
-                
-    def restore(self, model: nn.Module):
-        """Restaura los pesos originales del modelo tras la evaluación."""
-        for name, param in model.named_parameters():
-            if param.requires_grad:
-                assert name in self.original
-                param.data = self.original[name]
-        self.original = {}
+        self.module = copy.deepcopy(model).eval().requires_grad_(False)
 
-
-class MelanomaClassifier(nn.Module):
-    """
-    Clasificador de melanoma basado en EfficientNet-B4.
-    """
-    def __init__(self, freeze_strategy: str = 'partial'):
-        super(MelanomaClassifier, self).__init__()
-        
-        # Cargar EfficientNet-B4 con pesos pre-entrenados en ImageNet
-        weights = EfficientNet_B4_Weights.IMAGENET1K_V1
-        model = efficientnet_b4(weights=weights)
-        
-        # Guardamos la red base (extrae características)
-        self.features = model.features
-        
-        # Dimensión de las características para B4 es 1792
-        in_features = 1792
-        
-        # Cabeza de clasificación personalizada
-        self.pool = nn.AdaptiveAvgPool2d(1)
-        self.flatten = nn.Flatten()
-        
-        self.classifier = nn.Sequential(
-            nn.BatchNorm1d(in_features),
-            nn.Dropout(0.5),
-            nn.Linear(in_features, 512),
-            nn.GELU(),
-            nn.BatchNorm1d(512),
-            nn.Dropout(0.3),
-            nn.Linear(512, 1)  # Salida única para BCEWithLogitsLoss
-        )
-        
-        # Inicialización de Xavier para la cabeza del clasificador
-        self._initialize_weights()
-        
-        # Aplicamos estrategia de congelación inicial
-        self._apply_freeze_strategy(freeze_strategy)
-        
-        self._print_model_stats()
-        
-    def _initialize_weights(self):
-        """Inicializa los pesos de la cabeza de clasificación."""
-        for m in self.classifier.modules():
-            if isinstance(m, nn.Linear):
-                nn.init.xavier_normal_(m.weight)
-                if m.bias is not None:
-                    nn.init.zeros_(m.bias)
-            elif isinstance(m, nn.BatchNorm1d):
-                nn.init.ones_(m.weight)
-                nn.init.zeros_(m.bias)
-                
-    def _apply_freeze_strategy(self, strategy: str):
-        """Aplica la estrategia de congelación a los parámetros de las características."""
-        if strategy == 'all':
-            for param in self.features.parameters():
-                param.requires_grad = False
-        elif strategy == 'partial':
-            # Congela los primeros 5 bloques (features[0:5])
-            for block in self.features[:5]:
-                for param in block.parameters():
-                    param.requires_grad = False
-            # Descongela del bloque 5 en adelante
-            for block in self.features[5:]:
-                for param in block.parameters():
-                    param.requires_grad = True
-        elif strategy == 'none':
-            for param in self.features.parameters():
-                param.requires_grad = True
-
-        self._freeze_all_batchnorm()
-
-    def unfreeze_to_depth(self, depth: int):
-        """
-        Descongelación progresiva por profundidad (bloques desde el final).
-        - depth=0: solo se entrena el clasificador.
-        - depth=1: features[-1] + clasificador.
-        - depth=2: features[-2:] + clasificador, etc.
-        """
-        # Primero congela todas las características
-        for param in self.features.parameters():
-            param.requires_grad = False
-
-        if depth > 0:
-            for block in self.features[-depth:]:
-                for param in block.parameters():
-                    param.requires_grad = True
-
-        # Las BatchNorm se mantienen SIEMPRE congeladas (afín + running stats),
-        # incluso dentro de bloques recién descongelados. Con 1.8% de prevalencia
-        # maligna, muchos mini-batches apenas contienen positivos: dejar que las
-        # BN reestimen sus estadísticas o su escala/desplazamiento en ese régimen
-        # introduce ruido que se suma al del propio shock de descongelar pesos.
-        self._freeze_all_batchnorm()
-
-        print(f"[*] Descongelación progresiva aplicada. Profundidad: {depth}")
-        self._print_model_stats()
-
-    def _freeze_all_batchnorm(self):
-        """
-        Congela TODAS las BatchNorm del backbone: las pone en eval() (para que
-        running_mean/running_var no se actualicen) y fija requires_grad=False
-        en su weight/bias (para que tampoco reciban gradiente). Se aplica sin
-        importar si el bloque que las contiene está congelado o no.
-        """
-        for m in self.features.modules():
-            if isinstance(m, nn.BatchNorm2d):
-                m.eval()
-                if m.weight is not None:
-                    m.weight.requires_grad = False
-                if m.bias is not None:
-                    m.bias.requires_grad = False
-
-    def train(self, mode: bool = True):
-        """
-        Override: nn.Module.train(True) reactiva el modo entrenamiento de TODOS
-        los submódulos, incluidas las BatchNorm de bloques congelados. Tras
-        llamar a la implementación base, volvemos a congelar esas BN para que
-        sus estadísticas (running_mean/var) no se muevan mientras sus pesos
-        siguen frozen.
-        """
-        super().train(mode)
-        if mode:
-            self._freeze_all_batchnorm()
-        return self
-        
-    def get_features_layer(self):
-        """Retorna la última capa convolucional, útil para Grad-CAM."""
-        return self.features[-1]
-        
-    def forward(self, x):
-        x = self.features(x)
-        x = self.pool(x)
-        x = self.flatten(x)
-        x = self.classifier(x)
-        return x
-        
-    def _print_model_stats(self):
-        """Imprime las estadísticas básicas de los parámetros del modelo."""
-        total_params = sum(p.numel() for p in self.parameters())
-        trainable_params = sum(p.numel() for p in self.parameters() if p.requires_grad)
-        print(f"Total params: {total_params:,} | Trainable: {trainable_params:,}")
-
-
-def build_optimizer_and_scheduler(
-    model: nn.Module, 
-    lr_backbone: float = 1e-4, 
-    lr_head: float = 1e-3, 
-    weight_decay: float = 1e-4, 
-    n_epochs: int = 60, 
-    warmup_epochs: int = 5, 
-    eta_min: float = 1e-7
-) -> Tuple[optim.Optimizer, Any]:
-    """
-    Construye el optimizador AdamW con tasas de aprendizaje diferenciadas
-    y un scheduler secuencial (Warmup Linear -> Cosine Annealing).
-    """
-    head_params = list(model.classifier.parameters())
-    backbone_params = [p for p in model.features.parameters() if p.requires_grad]
-    
-    optimizer = optim.AdamW([
-        {'params': backbone_params, 'lr': lr_backbone},
-        {'params': head_params, 'lr': lr_head}
-    ], weight_decay=weight_decay)
-    
-    warmup_scheduler = LinearLR(optimizer, start_factor=0.1, total_iters=warmup_epochs)
-    # CosineAnnealingLR: decaimiento monótono hasta eta_min a lo largo de las
-    # épocas restantes. A diferencia de CosineAnnealingWarmRestarts, el LR
-    # nunca vuelve a subir a un pico — evita que un "warm restart" coincida
-    # con una descongelación progresiva y desestabilice el backbone dos veces
-    # a la vez (LR alto + bloques recién liberados).
-    cosine_scheduler = CosineAnnealingLR(
-        optimizer,
-        T_max=max(n_epochs - warmup_epochs, 1),
-        eta_min=eta_min
-    )
-    
-    scheduler = SequentialLR(
-        optimizer, 
-        schedulers=[warmup_scheduler, cosine_scheduler], 
-        milestones=[warmup_epochs]
-    )
-    
-    return optimizer, scheduler
-
-
-class ModelTrainer:
-    """
-    Clase encargada de entrenar y validar el modelo.
-    Incluye acumulación de gradientes, EMA, descongelación progresiva,
-    precisión mixta y early stopping.
-    """
-    def __init__(
-        self, 
-        model: nn.Module, 
-        criterion: nn.Module, 
-        optimizer: optim.Optimizer,
-        scheduler: Any,
-        device: torch.device = torch.device('cpu'),
-        checkpoint_dir: str = './checkpoints',
-        gradient_accumulation_steps: int = 4,
-        use_ema: bool = True,
-        ema_decay: float = 0.999,
-        label_smoothing: float = 0.1,
-        patience: int = 15
-    ):
-        self.model = model.to(device)
-        self.criterion = criterion
-        self.optimizer = optimizer
-        self.scheduler = scheduler
-        self.device = device
-        self.checkpoint_dir = checkpoint_dir
-        self.gradient_accumulation_steps = gradient_accumulation_steps
-        self.use_ema = use_ema
-        self.ema = EMA(model, ema_decay) if use_ema else None
-        self.label_smoothing = label_smoothing
-        self.patience = patience
-        
-        import os
-        os.makedirs(checkpoint_dir, exist_ok=True)
-        
-        self.best_auc = 0.0
-        self.best_model_weights = None
-        self.lr_ramps: list = []  # mini warm-ups activos para bloques recién descongelados
-        # LR base "de referencia" del grupo backbone, tomado de 'initial_lr'
-        # (fijado por los schedulers en su __init__ y no modificado después).
-        # Independiente de dónde esté el coseno en un momento dado: sirve de
-        # ancla fija para escalar el LR de los grupos que se añaden al
-        # descongelar más profundidad.
-        backbone_group = self.optimizer.param_groups[0]
-        self.base_backbone_lr = backbone_group.get('initial_lr', backbone_group['lr'])
-        self.history: Dict[str, list] = {
-            'train_loss': [], 'val_loss': [], 
-            'train_acc': [], 'val_acc': [], 
-            'val_auc': [], 'lr': []
-        }
-        
-    def _train_one_epoch(self, dataloader) -> Tuple[float, float]:
-        self.model.train()
-        running_loss = 0.0
-        all_preds = []
-        all_labels = []
-        
-        self.optimizer.zero_grad()
-        
-        for i, (inputs, labels) in enumerate(dataloader):
-            inputs = inputs.to(self.device)
-            # Adaptamos las etiquetas a formato float para BCEWithLogitsLoss
-            labels = labels.to(self.device).float().view(-1, 1)
-            
-            # Soporte para precisión mixta (solo CUDA)
-            use_amp = 'cuda' in str(self.device)
-            with torch.autocast(device_type='cuda', enabled=use_amp):
-                outputs = self.model(inputs)
-                loss = self.criterion(outputs, labels)
-                # Escalar la pérdida en base a la acumulación de gradientes
-                loss = loss / self.gradient_accumulation_steps
-            
-            loss.backward()
-            
-            # Paso de optimización (y clipping) tras acumular gradientes
-            if (i + 1) % self.gradient_accumulation_steps == 0 or (i + 1) == len(dataloader):
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
-                
-                self.optimizer.step()
-                self.optimizer.zero_grad()
-                
-                # Actualizar EMA después del step
-                if self.use_ema:
-                    self.ema.update(self.model)
-            
-            # Acumulamos el loss real 
-            running_loss += loss.item() * self.gradient_accumulation_steps * inputs.size(0)
-            
-            # Predicciones (labels pueden ser continuos por CutMix/MixUp)
-            probs = torch.sigmoid(outputs)
-            preds = (probs > 0.5).float()
-            # Redondear labels para accuracy (CutMix/MixUp produce labels continuos)
-            rounded_labels = (labels > 0.5).float()
-            
-            all_preds.extend(preds.detach().cpu().numpy().ravel())
-            all_labels.extend(rounded_labels.cpu().numpy().ravel())
-            
-        epoch_loss = running_loss / len(dataloader.dataset)
-        epoch_acc = accuracy_score(all_labels, all_preds)
-        
-        return epoch_loss, epoch_acc
-        
-    def _validate(self, dataloader) -> Tuple[float, float, float]:
-        if self.use_ema:
-            self.ema.apply_shadow(self.model)
-            
-        self.model.eval()
-        running_loss = 0.0
-        all_probs = []
-        all_preds = []
-        all_labels = []
-        
-        with torch.no_grad():
-            for inputs, labels in dataloader:
-                inputs = inputs.to(self.device)
-                labels = labels.to(self.device).float().view(-1, 1)
-                
-                use_amp = 'cuda' in str(self.device)
-                with torch.autocast(device_type='cuda', enabled=use_amp):
-                    outputs = self.model(inputs)
-                    loss = self.criterion(outputs, labels)
-                    
-                running_loss += loss.item() * inputs.size(0)
-                
-                probs = torch.sigmoid(outputs)
-                preds = (probs > 0.5).float()
-                rounded_labels = (labels > 0.5).float()
-                
-                all_probs.extend(probs.cpu().numpy().ravel())
-                all_preds.extend(preds.cpu().numpy().ravel())
-                all_labels.extend(rounded_labels.cpu().numpy().ravel())
-                
-        # Restaurar tras la evaluación si se usó EMA
-        if self.use_ema:
-            self.ema.restore(self.model)
-            
-        epoch_loss = running_loss / len(dataloader.dataset)
-        epoch_acc = accuracy_score(all_labels, all_preds)
-        
-        # Calcular AUC
-        try:
-            epoch_auc = roc_auc_score(all_labels, all_probs)
-        except ValueError:
-            # Por si solo hay una clase en el batch/dataset
-            epoch_auc = 0.0
-            
-        return epoch_loss, epoch_acc, epoch_auc
-        
-    def _register_unfrozen_group(self, epoch_idx: int, depth: int, ramp_epochs: int = 3,
-                                  start_frac: float = 0.1, depth_lr_decay: float = 0.5) -> None:
-        """
-        Tras un unfreeze_to_depth, detecta los parámetros que han pasado a
-        requires_grad=True y que todavía no están en ningún grupo del
-        optimizer. Los añade como grupo nuevo con LR reducido y lo deja
-        marcado para un mini warm-up de `ramp_epochs` épocas, evitando el
-        cold-start de AdamW (momentos exp_avg/exp_avg_sq arrancando a cero
-        de golpe).
-
-        LR discriminativo por profundidad: el `target_lr` NO se toma del
-        valor "vivo" del scheduler (podía coincidir con un pico y contaminar
-        el warm-up), sino que se fija como el lr_backbone base ya escalado
-        por `depth_lr_decay ** (depth - 1)`. depth=1 descongela el bloque
-        final (más específico de la tarea) y usa el LR base completo; cada
-        paso de profundidad adicional libera bloques más genéricos/cercanos
-        a la entrada y recibe un LR progresivamente menor, para no
-        sobrescribir features de ImageNet que ya son útiles.
-        """
-        tracked_ids = set()
-        for group in self.optimizer.param_groups:
-            for p in group['params']:
-                tracked_ids.add(id(p))
-
-        new_params = [p for p in self.model.features.parameters()
-                      if p.requires_grad and id(p) not in tracked_ids]
-
-        if not new_params:
-            return
-
-        base_backbone_lr = self.base_backbone_lr
-        target_lr = base_backbone_lr * (depth_lr_decay ** max(depth - 1, 0))
-        self.optimizer.add_param_group({'params': new_params, 'lr': target_lr * start_frac})
-
-        self.lr_ramps.append({
-            'group_idx': len(self.optimizer.param_groups) - 1,
-            'target_lr': target_lr,
-            'start_frac': start_frac,
-            'start_epoch': epoch_idx,
-            'ramp_epochs': ramp_epochs,
-        })
-        print(f"[*] Nuevo grupo de LR registrado (idx={self.lr_ramps[-1]['group_idx']}, "
-              f"depth={depth}) con warm-up de {ramp_epochs} épocas hacia lr~{target_lr:.2e}")
-
-    def _update_lr_ramps(self, epoch_idx: int) -> None:
-        """
-        Actualiza el LR de los grupos en warm-up. El scheduler principal
-        (SequentialLR/Cosine) solo conoce los grupos originales, así que
-        estos grupos "extra" se pilotan a mano aquí. Durante el warm-up
-        interpolan linealmente desde start_frac*target_lr hasta su propio
-        target_lr fijo (ya NO el LR vivo del grupo backbone, para no heredar
-        picos). Una vez terminado el warm-up, el grupo sigue la misma forma
-        relativa que el coseno principal: se escala por la fracción que
-        representa el LR vivo del backbone respecto a su propio máximo.
-        """
-        if not self.lr_ramps:
-            return
-        backbone_lr_now = self.optimizer.param_groups[0]['lr']
-        backbone_progress = backbone_lr_now / self.base_backbone_lr if self.base_backbone_lr > 0 else 1.0
-        for ramp in self.lr_ramps:
-            elapsed = epoch_idx - ramp['start_epoch']
-            if elapsed < ramp['ramp_epochs']:
-                progress = (elapsed + 1) / ramp['ramp_epochs']
-                floor = ramp['target_lr'] * ramp['start_frac']
-                lr = floor + (ramp['target_lr'] - floor) * progress
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        for avg, new in zip(self.module.state_dict().values(), model.state_dict().values()):
+            if avg.dtype.is_floating_point:
+                avg.lerp_(new, 1 - self.decay)
             else:
-                # Tras el warm-up, sigue la misma forma de decaimiento relativo
-                # que el coseno principal, pero escalada a su propio target_lr.
-                lr = ramp['target_lr'] * backbone_progress
-            self.optimizer.param_groups[ramp['group_idx']]['lr'] = lr
+                avg.copy_(new)
 
-    def train(self, train_loader, val_loader, num_epochs: int,
-              max_unfreeze_depth: int = 0, unfreeze_start_epoch: int = 1,
-              unfreeze_interval: int = 8) -> Dict[str, list]:
-        epochs_no_improve = 0
-        self.best_model_weights = copy.deepcopy(self.model.state_dict())
 
-        # Calendario de descongelación progresiva. Cambios respecto a la v3.1:
-        #  - Profundidad máxima limitada a `max_unfreeze_depth` (por defecto 0
-        #    para este experimento, antes 2, antes 4): con max_unfreeze_depth=0
-        #    solo se descongela la profundidad 0 en unfreeze_start_epoch (la
-        #    cabeza/clasificador, ~923K params trainable de 18.5M totales) y
-        #    el backbone permanece congelado el resto del entrenamiento —
-        #    no hay más eventos de descongelación. Es la prueba de "solo
-        #    entrenar la capa 0" para ver si el backbone congelado (features
-        #    ImageNet sin adaptar) ya es suficiente o si el problema está en
-        #    otro sitio (datos, umbral, cabeza).
-        #  - Intervalo más amplio (`unfreeze_interval` épocas en vez de 5)
-        #    para dar tiempo a que pesos/optimizer se asienten tras cada
-        #    descongelación antes de la siguiente (sin efecto real aquí, ya
-        #    que solo hay un evento de descongelación).
-        unfreeze_schedule = {
-            unfreeze_start_epoch + i * unfreeze_interval: i
-            for i in range(max_unfreeze_depth + 1)
-        }
+# ── Inferencia ───────────────────────────────────────────────────────────────
+def autocast_for(device: torch.device):
+    """Precisión mixta en CUDA; en MPS/CPU no compensa."""
+    if device.type != "cuda":
+        return nullcontext()
+    return torch.autocast("cuda", dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
 
-        for epoch in range(num_epochs):
-            print(f"\nEpoch {epoch+1}/{num_epochs}")
-            print("-" * 15)
 
-            if hasattr(self.model, 'unfreeze_to_depth'):
-                if (epoch + 1) in unfreeze_schedule:
-                    depth = unfreeze_schedule[epoch + 1]
-                    self.model.unfreeze_to_depth(depth)
-                    if depth > 0:
-                        # Mini warm-up de LR para los parámetros recién liberados
-                        self._register_unfrozen_group(epoch_idx=epoch, depth=depth)
+def d4_views(x: torch.Tensor, n_views: int) -> List[torch.Tensor]:
+    """Las simetrías del cuadrado: identidad + 3 rotaciones, y lo mismo reflejado."""
+    if n_views not in (1, 4, 8):
+        raise ValueError("n_views debe ser 1, 4 u 8.")
+    views = [torch.rot90(x, k, dims=(2, 3)) for k in range(min(n_views, 4))]
+    if n_views == 8:
+        flipped = x.flip(3)
+        views += [torch.rot90(flipped, k, dims=(2, 3)) for k in range(4)]
+    return views
 
-            start_time = time.time()
-            
-            train_loss, train_acc = self._train_one_epoch(train_loader)
-            val_loss, val_acc, val_auc = self._validate(val_loader)
-            
-            # Actualizar scheduler (grupos originales) y los mini warm-ups (grupos extra)
-            self.scheduler.step()
-            self._update_lr_ramps(epoch_idx=epoch)
-            
-            epoch_time = time.time() - start_time
-            current_lr = self.optimizer.param_groups[0]['lr']
-            
-            self.history['train_loss'].append(train_loss)
-            self.history['val_loss'].append(val_loss)
-            self.history['train_acc'].append(train_acc)
-            self.history['val_acc'].append(val_acc)
-            self.history['val_auc'].append(val_auc)
-            self.history['lr'].append(current_lr)
-            
-            print(f"Train Loss: {train_loss:.4f} | Acc: {train_acc:.4f}")
-            print(f"Val Loss:   {val_loss:.4f} | Acc: {val_acc:.4f} | AUC: {val_auc:.4f}")
-            print(f"LR: {current_lr:.2e} | Time: {epoch_time:.2f}s")
-            
-            if val_auc > self.best_auc:
-                self.best_auc = val_auc
-                self.best_model_weights = copy.deepcopy(self.model.state_dict())
-                if self.use_ema:
-                    self.best_ema_weights = copy.deepcopy(self.ema.shadow)
-                epochs_no_improve = 0
-                # Guardar checkpoint
-                self._save_checkpoint(epoch + 1, val_auc)
-                print(f"[*] AUC validation mejorado a {self.best_auc:.4f}. Modelo guardado.")
-            else:
-                epochs_no_improve += 1
-                
-            if epochs_no_improve >= self.patience:
-                print(f"Early stopping activado. Sin mejoras durante {self.patience} epochs.")
-                break
-                
-        print("Entrenamiento completado. Restaurando los mejores pesos...")
-        self.model.load_state_dict(self.best_model_weights)
-        if self.use_ema and hasattr(self, 'best_ema_weights'):
-            self.ema.shadow = self.best_ema_weights
-            self.ema.apply_shadow(self.model)
-            
-        return self.history
-    
-    def _save_checkpoint(self, epoch: int, val_auc: float) -> None:
-        """Guarda el checkpoint del mejor modelo."""
-        import os
-        checkpoint = {
-            "epoch": epoch,
-            "model_state_dict": self.model.state_dict(),
-            "optimizer_state_dict": self.optimizer.state_dict(),
-            "val_auc": float(val_auc),
-            "history": self.history,
-        }
-        if self.use_ema:
-            checkpoint["ema_shadow"] = self.ema.shadow
-        path = os.path.join(self.checkpoint_dir, "best_model.pth")
-        torch.save(checkpoint, path)
 
-    def load_best_model(self) -> None:
-        """Carga los pesos del mejor checkpoint para inferencia."""
-        import os
-        path = os.path.join(self.checkpoint_dir, "best_model.pth")
-        if os.path.exists(path):
-            checkpoint = torch.load(path, map_location=self.device, weights_only=False)
-            self.model.load_state_dict(checkpoint["model_state_dict"])
-            if self.use_ema and "ema_shadow" in checkpoint:
-                self.ema.shadow = checkpoint["ema_shadow"]
-                self.ema.apply_shadow(self.model)
-            print(f"✅ Mejor modelo cargado (época {checkpoint['epoch']}, "
-                  f"AUC={checkpoint['val_auc']:.4f})")
-        else:
-            print("⚠️  No se encontró checkpoint. Usando modelo actual.")
+@torch.no_grad()
+def predict_logits(model: nn.Module, loader: DataLoader, device: torch.device,
+                   n_views: int = 1) -> Tuple[np.ndarray, np.ndarray]:
+    """Devuelve (etiquetas, logits), promediando `n_views` vistas (TTA)."""
+    model.eval()
+    labels, logits = [], []
+    for x, y in loader:
+        x = to_device(x, device)
+        with autocast_for(device):
+            out = torch.stack([model(v).float() for v in d4_views(x, n_views)]).mean(0)
+        logits.append(out.cpu())
+        labels.append(y)
+    return torch.cat(labels).numpy().astype(int), torch.cat(logits).numpy().astype(np.float64)
 
-if __name__ == '__main__':
-    # Test simple de inicialización y flujo forward
-    print("Iniciando prueba rápida de MelanomaClassifier (EfficientNet-B4)...")
-    model = MelanomaClassifier(freeze_strategy='partial')
-    
-    # Simular un batch (2 imágenes RGB de 224x224)
-    x = torch.randn(2, 3, 224, 224)
-    out = model(x)
-    print(f"Shape de salida (esperado [2, 1]): {out.shape}")
-    
-    print("\nPrueba de descongelación progresiva (depth=0, depth=2):")
-    model.unfreeze_to_depth(0)
-    model.unfreeze_to_depth(2)
-    
-    print("\n[OK] El archivo model.py ha sido ejecutado/probado con éxito.")
+
+# ── Entrenamiento ────────────────────────────────────────────────────────────
+def build_optimizer(model: MelanomaClassifier, cfg: Config) -> torch.optim.Optimizer:
+    """AdamW con LR distinto para backbone y cabeza; sin weight decay en sesgos ni normalizaciones."""
+    groups = []
+    for module, lr in ((model.features, cfg.lr_backbone), (model.head, cfg.lr_head)):
+        params = list(module.parameters())
+        groups.append({"params": [p for p in params if p.ndim > 1], "lr": lr,
+                       "weight_decay": cfg.weight_decay})
+        groups.append({"params": [p for p in params if p.ndim <= 1], "lr": lr, "weight_decay": 0.0})
+    return torch.optim.AdamW(groups)
+
+
+def build_scheduler(optimizer, steps_per_epoch: int, cfg: Config):
+    """Calentamiento lineal y decaimiento coseno, paso a paso."""
+    warmup = max(steps_per_epoch * cfg.warmup_epochs, 1)
+    total = max(steps_per_epoch * cfg.epochs, warmup + 1)
+
+    def factor(step: int) -> float:
+        if step < warmup:
+            return (step + 1) / warmup
+        progress = min((step - warmup) / (total - warmup), 1.0)
+        return 0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * progress))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
+
+
+def _save(obj, path: Path) -> None:
+    tmp = path.with_suffix(".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
+def load_run(run_dir, device: torch.device) -> Tuple[MelanomaClassifier, Config, Dict]:
+    """Carga el mejor modelo (pesos EMA) de un entrenamiento y su configuración."""
+    path = Path(run_dir) / "best.pt"
+    if not path.exists():
+        raise FileNotFoundError(f"No existe '{path}'. Entrena antes con run_pipeline.py.")
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    cfg = Config(**ckpt["config"])
+    model = MelanomaClassifier(cfg.arch, pretrained=False, dropout=cfg.dropout)
+    model.load_state_dict(ckpt["model"])
+    return model.to(device).eval(), cfg, ckpt
+
+
+def train_model(model: MelanomaClassifier, loaders: Dict[str, DataLoader], cfg: Config,
+                device: torch.device, resume: bool = False) -> Dict[str, list]:
+    """Entrena y guarda en `cfg.run_dir`:
+
+    best.pt  pesos EMA de la época con mejor AUC en validación (para inferencia)
+    last.pt  estado completo, para reanudar si el trabajo se corta
+    """
+    run_dir = cfg.run_dir
+    run_dir.mkdir(parents=True, exist_ok=True)
+    last_path = run_dir / "last.pt"
+
+    model = model.to(device)
+    ema = EMA(model, cfg.ema_decay)
+    optimizer = build_optimizer(model, cfg)
+    scheduler = build_scheduler(optimizer, len(loaders["train"]), cfg)
+    use_scaler = device.type == "cuda" and not torch.cuda.is_bf16_supported()
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+    history: Dict[str, list] = {"train_loss": [], "val_auc": [], "lr": []}
+
+    if last_path.exists():
+        if not resume:
+            raise FileExistsError(
+                f"'{run_dir}' ya contiene un entrenamiento. Usa --resume para continuarlo "
+                "o cambia --run-name."
+            )
+        state = torch.load(last_path, map_location="cpu", weights_only=True)
+        # Cambiar cualquier otra cosa a mitad invalidaría el experimento.
+        ignore = {"data_dir", "checkpoints_dir", "num_workers", "pretrained"}
+        changed = [k for k, v in asdict(cfg).items() if k not in ignore and state["config"].get(k) != v]
+        if changed:
+            raise ValueError(f"No se puede reanudar '{run_dir}': ha cambiado la configuración ({changed}).")
+        model.load_state_dict(state["model"])
+        ema.module.load_state_dict(state["ema"])
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        scaler.load_state_dict(state["scaler"])
+        history = state["history"]
+        print(f"Reanudando tras la época {len(history['val_auc'])}")
+
+    for epoch in range(len(history["val_auc"]), cfg.epochs):
+        if history["val_auc"] and epoch - 1 - int(np.argmax(history["val_auc"])) >= cfg.patience:
+            print(f"Parada temprana: {cfg.patience} épocas sin mejorar.")
+            break
+
+        start = time.time()
+        loaders["train"].generator.manual_seed(cfg.seed * 1000 + epoch)
+        loss = _train_one_epoch(model, ema, loaders["train"], optimizer, scheduler, scaler, cfg, device)
+        labels, logits = predict_logits(ema.module, loaders["val"], device)
+        auc = float(roc_auc_score(labels, logits))
+        is_best = not history["val_auc"] or auc > max(history["val_auc"])
+
+        history["train_loss"].append(loss)
+        history["val_auc"].append(auc)
+        history["lr"].append(optimizer.param_groups[0]["lr"])
+        print(f"Época {epoch + 1:>2}/{cfg.epochs} | loss {loss:.4f} | val AUC {auc:.4f}"
+              f"{' *' if is_best else ''} | {time.time() - start:.0f}s", flush=True)
+
+        if is_best:
+            _save({"model": ema.module.state_dict(), "config": asdict(cfg),
+                   "epoch": epoch + 1, "val_auc": auc}, run_dir / "best.pt")
+        _save({"model": model.state_dict(), "ema": ema.module.state_dict(),
+               "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
+               "scaler": scaler.state_dict(), "history": history, "config": asdict(cfg)}, last_path)
+        (run_dir / "history.json").write_text(json.dumps(history, indent=2))
+
+    print(f"Mejor val AUC: {max(history['val_auc']):.4f} (época {int(np.argmax(history['val_auc'])) + 1})")
+    return history
+
+
+def _train_one_epoch(model, ema, loader, optimizer, scheduler, scaler, cfg: Config,
+                     device: torch.device) -> float:
+    model.train()
+    total, seen = 0.0, 0
+    for x, y in loader:
+        x, y = to_device(x, device), to_device(y, device)
+        target = y * (1 - cfg.label_smoothing) + 0.5 * cfg.label_smoothing
+        with autocast_for(device):
+            logits = model(x)
+        loss = F.binary_cross_entropy_with_logits(logits.float(), target)
+        value = loss.item()
+        if not math.isfinite(value):
+            raise RuntimeError(f"La pérdida se ha vuelto {value}: baja el learning rate.")
+
+        optimizer.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scaler.step(optimizer)
+        scaler.update()
+        scheduler.step()
+        ema.update(model)
+        total += value * len(x)
+        seen += len(x)
+    return total / seen
