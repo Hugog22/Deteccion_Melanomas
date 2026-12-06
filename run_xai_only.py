@@ -1,80 +1,42 @@
-import os
-import torch
-import pandas as pd
-from PIL import Image
-import numpy as np
-import matplotlib.pyplot as plt
-import warnings
-warnings.filterwarnings('ignore')
+"""Genera mapas Grad-CAM++ de un modelo ya entrenado.
 
-from src.model import MelanomaClassifier
-from src.data_pipeline import get_transforms, apply_circular_crop
-from src.xai_gradcam import CleverHansAnalyzer, GradCAMPlusPlus
-from run_pipeline import CONFIG
+    python run_xai_only.py --run b4_380 --split val --n-per-class 6
+"""
 
-def main():
-    print("Recalculando mapas Grad-CAM++ sin re-entrenar...")
-    device = torch.device('cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu')
-    
-    # 1. Cargar el modelo ya entrenado
-    model = MelanomaClassifier(freeze_strategy=CONFIG["freeze_strategy"])
-    ckpt_path = os.path.join(CONFIG["checkpoint_dir"], "best_model.pth")
-    if not os.path.exists(ckpt_path):
-        print(f"No se encontró el modelo en {ckpt_path}. ¡Debes entrenar primero!")
-        return
-        
-    model.load_state_dict(torch.load(ckpt_path, map_location=device))
-    model.to(device)
-    model.eval()
-    
-    # 2. Configurar analizador
-    target_layer = model.get_features_layer()
-    analyzer = CleverHansAnalyzer(
-        model=model, target_layer=target_layer,
-        device=device, use_gradcam_pp=True
-    )
-    
-    # 3. Cargar datos
-    df = pd.read_csv(os.path.join(CONFIG["data_dir"], "metadata.csv"))
-    test_df = df[df["split"] == "test"].copy()
-    
-    transform_test = get_transforms("test", CONFIG["img_size"], condition="partial")
-    
-    # Selección BALANCEADA
-    n_per_class = CONFIG["n_xai_samples"] // 2
-    test_benign = test_df[test_df["label"] == 0].sample(
-        n=min(n_per_class, len(test_df[test_df["label"] == 0])),
-        random_state=CONFIG["seed"]
-    )
-    test_malignant = test_df[test_df["label"] == 1].sample(
-        n=min(n_per_class, len(test_df[test_df["label"] == 1])),
-        random_state=CONFIG["seed"]
-    )
-    xai_selection = pd.concat([test_benign, test_malignant])
-    
-    xai_samples = []
-    for _, row in xai_selection.iterrows():
-        try:
-            img = Image.open(row["image_path"]).convert("RGB")
-            img_np = np.array(img)
-            img_np = apply_circular_crop(img_np)
-            img_tensor = transform_test(image=img_np)["image"]
-            artifact_type = row.get("artifact_type", "none")
-            xai_samples.append((img_tensor, row["label"], artifact_type, row["image_path"]))
-        except Exception as e:
-            print(f"Error cargando imagen: {e}")
-            
-    if xai_samples:
-        os.makedirs(CONFIG["results_dir"], exist_ok=True)
-        save_path = os.path.join(CONFIG["results_dir"], "gradcam_analysis_fixed.png")
-        fig_xai = analyzer.visualize_clever_hans_effect(
-            xai_samples,
-            save_path=save_path,
-            figsize=(22, 5)
-        )
-        print(f"✅ ¡Mapas corregidos generados en: {save_path}!")
-    else:
-        print("⚠️ No hay muestras para Grad-CAM.")
+import argparse
+from dataclasses import replace
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+
+from src.config import Config
+from src.data_pipeline import ISICDataset, prepare_data
+from src.model import get_device, load_run
+from src.xai_gradcam import plot_gradcam
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--run", default=Config.run_name)
+    parser.add_argument("--split", choices=("val", "test"), default="val")
+    parser.add_argument("--n-per-class", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=42, help="cambia las imágenes elegidas")
+    parser.add_argument("--data-dir", default=Config.data_dir)
+    parser.add_argument("--checkpoints-dir", default=Config.checkpoints_dir)
+    parser.add_argument("--results-dir", default="results")
+    args = parser.parse_args(argv)
+
+    device = get_device()
+    model, cfg, _ = load_run(Path(args.checkpoints_dir) / args.run, device)
+    cfg = replace(cfg, data_dir=args.data_dir)
+    out_dir = Path(args.results_dir) / args.run
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"gradcam_{args.split}_seed{args.seed}.png"
+    plot_gradcam(model, ISICDataset(prepare_data(cfg), args.split, cfg.img_size), device, out,
+                 args.n_per_class, args.seed)
+    print(f"Mapas guardados en '{out}'.")
+
 
 if __name__ == "__main__":
     main()

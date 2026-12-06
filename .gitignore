@@ -35,3 +35,6 @@ ENV/
 data/
 checkpoints/
 results/
+
+# Clúster
+slurm-*.out
